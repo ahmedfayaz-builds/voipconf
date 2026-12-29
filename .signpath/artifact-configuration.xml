@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration for VoIPconf Windows releases.
+  Paste this into the SignPath project (Artifact configurations) and keep it
+  in sync with this file. The release workflow uploads a GitHub Actions
+  artifact (a ZIP) that holds the Windows executable, and passes the crate
+  version as the "version" parameter.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="voipconf-windows-x86_64.exe" product-name="VoIPconf" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

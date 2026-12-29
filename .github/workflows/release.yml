@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      # Windows signing turns on once the SignPath token secret and
+      # organization variable exist. Without them, releases stay unsigned.
+      SIGNPATH_ENABLED: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+      # Tags get the real certificate. Manual runs use SignPath's test
+      # certificate so the pipeline can be tried without a release.
+      SIGNPATH_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || 'test-signing' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Stage artifact
+        shell: bash
+        run: cp target/release/voipconf.exe voipconf-windows-x86_64.exe
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: |
+          version=$(cargo pkgid | sed 's/.*[#@]//')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$version" ]]; then
+            echo "::error::Tag ${GITHUB_REF#refs/tags/} does not match crate version $version"
+            exit 1
+          fi
+
+      - name: Upload unsigned Windows binary for signing
+        id: upload-unsigned
+        if: env.SIGNPATH_ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: voipconf-windows-unsigned
+          path: voipconf-windows-x86_64.exe
+          if-no-files-found: error
+
+      - name: Sign Windows binary with SignPath
+        if: env.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'voipconf' }}
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'initial' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
+          wait-for-completion: true
+          # Release signing waits for a manual approval in SignPath.
+          wait-for-completion-timeout-in-seconds: 10800
+          output-artifact-directory: signed
+
+      - name: Use signed Windows binary
+        if: env.SIGNPATH_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $files = @('voipconf-windows-x86_64.exe')
+          foreach ($f in $files) {
+            if (-not (Test-Path "signed/$f")) { throw "SignPath did not return $f" }
+            Copy-Item "signed/$f" $f -Force
+          }
+          ./scripts/verify-windows-signature.ps1 -Files $files -RequireTrusted:($env:SIGNPATH_POLICY -eq 'release-signing')
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voipconf-windows-latest
+          path: voipconf-windows-x86_64.exe
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          # Only the final signed artifact, never voipconf-windows-unsigned.
+          pattern: voipconf-*-latest
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

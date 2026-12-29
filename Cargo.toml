@@ -2,6 +2,9 @@
 name = "voipconf"
 version = "0.3.0"
 edition = "2024"
+license = "MIT"
+description = "Multi-vendor LAN scanner and 3CX auto-provisioning utility"
+repository = "https://github.com/ahmedfayaz-builds/voipconf"
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "0d641cf02e7655b497931f025c95549f1ccd0517" }

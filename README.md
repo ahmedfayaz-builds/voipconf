@@ -29,11 +29,21 @@ CLI subcommands support `--json`, `--https`, `--port`, `--file`, `--pnp`, `--reb
 
 ## Building
 
-Requires Rust (2024 edition). On Windows MSVC, `build.rs` automatically embeds `assets/icon.ico` when `rc.exe` is available.
+Requires Rust (2024 edition). On Windows MSVC, `build.rs` embeds `assets/icon.ico` and PE version metadata (`ProductName = VoIPconf`, `ProductVersion`) using `rc.exe`.
 
 ```sh
 cargo test
 cargo build --release
 ```
 
-Built by [ahmedfayaz.com](https://ahmedfayaz.com).
+## Documentation
+
+- [Code signing](docs/code-signing.md) — How Windows releases are signed with SignPath Foundation, and the code signing policy.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). Team roles and the privacy policy are in [docs/code-signing.md](docs/code-signing.md#code-signing-policy).
+
+## License
+
+[MIT](LICENSE) — Built by [ahmedfayaz.com](https://ahmedfayaz.com).
