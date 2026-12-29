@@ -19,12 +19,6 @@ pub static KEY: Icon = Icon {
     body: r#"<circle cx="5.5" cy="9.5" r="3" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M7.7 7.3L13 2M11 4l1.8 1.8M9.5 5.5L11 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
 };
 
-pub static SERVER: Icon = Icon {
-    name: "voipconf-server",
-    view: 16.0,
-    body: r#"<rect x="2" y="2.5" width="12" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.5" fill="none"/><rect x="2" y="9" width="12" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.5" fill="none"/><circle cx="4.8" cy="4.75" r="0.7" fill="currentColor"/><circle cx="4.8" cy="11.25" r="0.7" fill="currentColor"/>"#,
-};
-
 pub static TERMINAL: Icon = Icon {
     name: "voipconf-terminal",
     view: 16.0,
@@ -59,4 +53,22 @@ pub static PHONE: Icon = Icon {
     name: "voipconf-phone",
     view: 16.0,
     body: r#"<path d="M3.5 3h2.2l1.1 2.8-1.5 1.1a8.2 8.2 0 0 0 3.8 3.8l1.1-1.5 2.8 1.1v2.2a1.2 1.2 0 0 1-1.3 1.2A10.6 10.6 0 0 1 2.3 4.3 1.2 1.2 0 0 1 3.5 3z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static SLIDERS: Icon = Icon {
+    name: "voipconf-sliders",
+    view: 16.0,
+    body: r#"<path d="M2.5 4.5h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="5.5" cy="4.5" r="1.6" stroke="currentColor" stroke-width="1.5" fill="none"/><circle cx="10.5" cy="11.5" r="1.6" stroke="currentColor" stroke-width="1.5" fill="none"/>"#,
+};
+
+pub static CHEVRON_UP: Icon = Icon {
+    name: "voipconf-chevron-up",
+    view: 16.0,
+    body: r#"<path d="M4 10l4-4 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static CHEVRON_DOWN: Icon = Icon {
+    name: "voipconf-chevron-down",
+    view: 16.0,
+    body: r#"<path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };

@@ -1,14 +1,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use rune::tok::type_;
 use rune::{
-    AppSpec, Color, Cursor, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, icon, oklch, row,
-    text,
+    AppSpec, Color, Cursor, Cx, El, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el, icon,
+    oklch, row, text,
 };
-use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Kit, Progress, ScrollBar, TextInput,
-};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, ScrollBar, TextInput};
 
 use crate::fanvil::{
     AuthKind, Credentials, DeviceStatus, FirmwareGen, PhoneDevice, ProbeResult, ProvisionConfig,
@@ -33,6 +30,14 @@ fn rt() -> &'static tokio::runtime::Runtime {
     })
 }
 
+static APP_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
+];
+
 enum BgEvent {
     ScanProgress { done: usize, total: usize },
     PhoneFound(PhoneDevice),
@@ -42,9 +47,43 @@ enum BgEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BottomTab {
-    Log,
-    Cli,
+enum MainView {
+    Phones,
+    ActivityLog,
+    CliPreview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavFilter {
+    AllVoip,
+    Vendor(PhoneVendor),
+    AllHttp,
+}
+
+impl NavFilter {
+    fn scan_filter(self) -> VendorFilter {
+        match self {
+            Self::Vendor(PhoneVendor::Fanvil) => VendorFilter::FanvilOnly,
+            Self::AllHttp => VendorFilter::AllHttp,
+            _ => VendorFilter::AllVoip,
+        }
+    }
+
+    fn matches(self, d: &PhoneDevice) -> bool {
+        match self {
+            Self::AllVoip => d.is_voip(),
+            Self::Vendor(v) => d.vendor_kind == v,
+            Self::AllHttp => true,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::AllVoip => "Phones",
+            Self::Vendor(v) => v.label(),
+            Self::AllHttp => "All HTTP hosts",
+        }
+    }
 }
 
 struct AppState {
@@ -55,7 +94,9 @@ struct AppState {
     server_edit: TextEdit,
     file_edit: TextEdit,
 
-    vendor_filter: VendorFilter,
+    main_view: MainView,
+    nav_filter: NavFilter,
+    show_options: bool,
     probe_during_scan: bool,
     enable_pnp: bool,
     reboot_after: bool,
@@ -69,7 +110,6 @@ struct AppState {
 
     devices: Vec<PhoneDevice>,
     active_ip: Option<String>,
-    bottom_tab: BottomTab,
     logs: Vec<String>,
     local_subnets: Vec<String>,
 
@@ -93,7 +133,9 @@ impl AppState {
             pass_edit: TextEdit::new("admin"),
             server_edit: TextEdit::new(""),
             file_edit: TextEdit::new(""),
-            vendor_filter: VendorFilter::AllVoip,
+            main_view: MainView::Phones,
+            nav_filter: NavFilter::AllVoip,
+            show_options: false,
             probe_during_scan: true,
             enable_pnp: true,
             reboot_after: false,
@@ -105,7 +147,6 @@ impl AppState {
             scan_cancel: None,
             devices: Vec::new(),
             active_ip: None,
-            bottom_tab: BottomTab::Log,
             logs: Vec::new(),
             local_subnets: subnets,
             tx_bg,
@@ -220,11 +261,13 @@ impl AppState {
         self.logs = vec![
             "12:01:02  Scanning 192.168.1.0/24 (254 hosts)".to_string(),
             "12:01:04  Found 192.168.1.101  Fanvil X4U  0C:38:3E:4A:12:01  Digest".to_string(),
-            "12:01:05  Found 192.168.1.102  Grandstream GRP2614  C0:74:AD:88:14:22  Session".to_string(),
+            "12:01:05  Found 192.168.1.102  Grandstream GRP2614  C0:74:AD:88:14:22  Session"
+                .to_string(),
             "12:01:05  Found 192.168.1.103  Snom D735  00:04:13:72:51:09  Digest".to_string(),
             "12:01:06  Found 192.168.1.104  Poly VVX 350  64:16:7F:23:09:44  Basic".to_string(),
             "12:01:06  Found 192.168.1.105  Yealink T46U  80:5E:C0:19:40:AB  Session".to_string(),
-            "12:01:12  Provisioned 192.168.1.101 -> http://192.168.1.50 (WebConfigCgi)".to_string(),
+            "12:01:12  Provisioned 192.168.1.101 -> http://192.168.1.50 (WebConfigCgi)"
+                .to_string(),
         ];
     }
 
@@ -255,6 +298,13 @@ impl AppState {
         }
     }
 
+    fn filtered_devices(&self) -> Vec<&PhoneDevice> {
+        self.devices
+            .iter()
+            .filter(|d| self.nav_filter.matches(d))
+            .collect()
+    }
+
     fn active_device(&self) -> Option<&PhoneDevice> {
         self.active_ip
             .as_deref()
@@ -281,6 +331,7 @@ impl AppState {
             Ok(v) => v,
             Err(e) => {
                 self.log(format!("Scan error: {e}"));
+                self.main_view = MainView::ActivityLog;
                 return;
             }
         };
@@ -290,9 +341,10 @@ impl AppState {
         self.scanning = true;
         self.scan_done = 0;
         self.scan_total = ips.len();
+        self.main_view = MainView::Phones;
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = Some(cancel.clone());
-        let filter = self.vendor_filter;
+        let filter = self.nav_filter.scan_filter();
         let auto_probe = if self.probe_during_scan {
             Some(self.creds())
         } else {
@@ -350,7 +402,7 @@ impl AppState {
         let ips: Vec<String> = self
             .devices
             .iter()
-            .filter(|d| d.selected)
+            .filter(|d| d.selected && self.nav_filter.matches(d))
             .map(|d| d.ip.clone())
             .collect();
         if ips.is_empty() {
@@ -366,6 +418,7 @@ impl AppState {
         let cfg = self.prov_cfg();
         if cfg.server_input.is_empty() {
             self.log("Enter 3CX PBX IP or provisioning URL first");
+            self.show_options = false;
             return;
         }
         let Some(dev) = self.devices.iter_mut().find(|d| d.ip == ip) else {
@@ -374,10 +427,10 @@ impl AppState {
         let vendor = dev.vendor_kind;
         if vendor == PhoneVendor::Yealink && !cfg.reboot_after {
             self.active_ip = Some(ip.clone());
-            self.bottom_tab = BottomTab::Cli;
-            dev.last_message = "Use .cfg snippet in CLI / curl drawer".to_string();
+            self.main_view = MainView::CliPreview;
+            dev.last_message = "Use .cfg snippet in CLI / curl view".to_string();
             self.log(format!(
-                "Yealink {ip}: opened .cfg snippet in CLI / curl tab (v84+ blocks stateless writes)"
+                "Yealink {ip}: opened .cfg snippet in CLI / curl view (v84+ blocks stateless writes)"
             ));
             return;
         }
@@ -405,34 +458,34 @@ impl AppState {
         });
     }
 
-    fn apply_selected(&mut self) {
-        let ips: Vec<String> = self
+    fn apply_primary(&mut self) {
+        let selected_ips: Vec<String> = self
             .devices
             .iter()
-            .filter(|d| d.selected)
+            .filter(|d| d.selected && self.nav_filter.matches(d))
             .map(|d| d.ip.clone())
             .collect();
-        if ips.is_empty() {
-            self.log("No phones selected");
+        if !selected_ips.is_empty() {
+            for ip in selected_ips {
+                self.apply_one(ip);
+            }
             return;
         }
-        for ip in ips {
-            self.apply_one(ip);
-        }
-    }
-
-    fn apply_all_voip(&mut self) {
-        let ips: Vec<String> = self
+        let all_ips: Vec<String> = self
             .devices
             .iter()
-            .filter(|d| d.is_voip() && d.vendor_kind.supports_http_provision())
+            .filter(|d| {
+                self.nav_filter.matches(d)
+                    && d.is_voip()
+                    && d.vendor_kind.supports_http_provision()
+            })
             .map(|d| d.ip.clone())
             .collect();
-        if ips.is_empty() {
+        if all_ips.is_empty() {
             self.log("No HTTP-provisionable VoIP phones discovered yet");
             return;
         }
-        for ip in ips {
+        for ip in all_ips {
             self.apply_one(ip);
         }
     }
@@ -603,23 +656,8 @@ fn hairline_v(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_muted)
 }
 
-fn section_heading(ic: &'static rune::Icon, label: &str, k: &Kit) -> El {
-    row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .child(icon(ic, 14.0).color(k.c.icon_muted))
-        .child(text(label).font(k.ty.ui_medium).color(k.c.text_base))
-}
-
-fn field_label(label: &str, k: &Kit) -> El {
-    text(label).font(k.ty.small).color(k.c.text_muted)
-}
-
-/// Recessed segmented control track: quiet raised neutral active segment (no loud accent pills).
 fn seg_track(k: &Kit) -> El {
     row()
-        .w_full()
         .padding(4.0)
         .gap(4.0)
         .radius(8.0)
@@ -634,21 +672,6 @@ fn seg_item(
     k: &Kit,
     on_click: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let fill = if active {
-        k.c.layer_03
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if active {
-        k.c.border_base
-    } else {
-        Color::TRANSPARENT
-    };
-    let fg = if active {
-        k.c.text_base
-    } else {
-        k.c.text_muted
-    };
     el().key(key)
         .role("button")
         .label(label)
@@ -658,64 +681,96 @@ fn seg_item(
         .shrink()
         .center()
         .h(24.0)
-        .px(8.0)
+        .px(6.0)
         .radius(4.0)
-        .fill(fill)
-        .border(1.0, border)
+        .fill(if active {
+            k.c.layer_03
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                k.c.border_base
+            } else {
+                Color::TRANSPARENT
+            },
+        )
         .on_press(on_click)
         .child(
             text(label)
-                .font(if active { k.ty.small_medium } else { k.ty.small })
-                .color(fg)
+                .font(if active {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(if active { k.c.text_base } else { k.c.text_muted })
                 .truncate(),
         )
 }
 
-fn tab_item(
+fn nav_row(
     key: &str,
-    ic: &'static rune::Icon,
+    ic: Option<&'static rune::Icon>,
     label: &str,
+    count: Option<usize>,
     active: bool,
     k: &Kit,
     on_click: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let fill = if active {
-        k.c.layer_03
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if active {
-        k.c.border_base
-    } else {
-        Color::TRANSPARENT
-    };
-    let fg = if active {
-        k.c.text_base
-    } else {
-        k.c.text_muted
-    };
-    el().key(key)
-        .role("tab")
+    let fg = if active { k.c.text_base } else { k.c.text_muted };
+    let icon_fg = if active { k.c.text_base } else { k.c.icon_muted };
+
+    let mut left = row().items_center().gap(8.0).grow(1.0).shrink().min_w(0.0);
+    if let Some(i) = ic {
+        left = left.child(el().w(16.0).center().child(icon(i, 15.0).color(icon_fg)));
+    }
+    left = left.child(
+        text(label)
+            .font(if active {
+                k.ty.ui_medium
+            } else {
+                k.ty.ui
+            })
+            .color(fg)
+            .truncate(),
+    );
+
+    let mut r = el()
+        .key(key)
+        .role("button")
         .label(label)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(24.0)
-        .px(12.0)
-        .radius(4.0)
-        .fill(fill)
-        .border(1.0, border)
-        .on_press(on_click)
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(icon(ic, 14.0).color(fg))
-                .child(
-                    text(label)
-                        .font(if active { k.ty.small_medium } else { k.ty.small })
-                        .color(fg),
-                ),
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .radius(8.0)
+        .fill(if active {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                k.c.border_muted
+            } else {
+                Color::TRANSPARENT
+            },
         )
+        .on_press(on_click);
+
+    let mut inner = row().w_full().h_full().items_center().justify_between().gap(8.0).child(left);
+    if let Some(c) = count {
+        inner = inner.child(
+            text(format!("{c}"))
+                .font(k.ty.mono)
+                .color(if c > 0 { k.c.text_muted } else { k.c.text_faint }),
+        );
+    }
+    r = r.child(inner);
+    r
 }
 
 fn preset_chip(
@@ -730,249 +785,525 @@ fn preset_chip(
         .focusable(true)
         .cursor(Cursor::Pointer)
         .px(8.0)
-        .h(24.0)
+        .h(28.0)
         .center()
-        .radius(4.0)
+        .radius(6.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
         .on_press(on_click)
         .child(text(label).font(k.ty.mono).color(k.c.text_muted))
 }
 
-fn header_bar(s: &AppState, k: &Kit) -> El {
+fn top_command_bar(s: &AppState, k: &Kit) -> El {
     let accent = signal_accent(s.dark);
     let theme_icon = if s.dark { &icons::SUN } else { &icons::MOON };
     let theme_label = if s.dark { "Light" } else { "Dark" };
+    let user_label = if s.user_edit.text.trim().is_empty() {
+        "Login".to_string()
+    } else {
+        format!("Login: {}", s.user_edit.text.trim())
+    };
+    let scan_meta = if s.scanning || s.scan_total > 0 {
+        format!("{} / {}", s.scan_done, s.scan_total)
+    } else {
+        String::new()
+    };
 
-    row()
-        .w_full()
-        .h(52.0)
+    let brand_zone = row()
+        .w(208.0)
+        .h_full()
         .px(16.0)
         .items_center()
+        .gap(10.0)
+        .child(
+            el().size(32.0, 32.0)
+                .radius(8.0)
+                .center()
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(icon(&icons::BRAND_MARK, 18.0).color(accent)),
+        )
+        .child(
+            text("VoIPconf")
+                .font(TextStyle::new(16.0, 600.0).lh(20.0))
+                .color(k.c.text_base),
+        );
+
+    let center_bar = row()
+        .grow(1.0)
+        .shrink()
+        .h_full()
+        .px(20.0)
+        .items_center()
         .justify_between()
+        .gap(12.0)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    el().w(212.0).child(
+                        TextInput::new(&s.cidr_edit)
+                            .placeholder("192.168.1.0/24")
+                            .label("Subnet CIDR or IP range")
+                            .width(None)
+                            .on_edit(|s: &mut AppState| &mut s.cidr_edit)
+                            .build(k),
+                    ),
+                )
+                .child(
+                    Button::new(if s.scanning {
+                        "Cancel scan"
+                    } else {
+                        "Scan network"
+                    })
+                    .variant(if s.scanning {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Contrast
+                    })
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut AppState| s.start_scan())
+                    .build(k),
+                )
+                .child(if !scan_meta.is_empty() {
+                    text(scan_meta).font(k.ty.mono).color(k.c.text_faint)
+                } else {
+                    el()
+                }),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    el().key("creds-toggle")
+                        .role("button")
+                        .label("Credentials")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(32.0)
+                        .px(12.0)
+                        .radius(8.0)
+                        .fill(if s.show_options {
+                            k.c.layer_02
+                        } else {
+                            k.c.layer_01
+                        })
+                        .border(
+                            1.0,
+                            if s.show_options {
+                                k.c.border_base
+                            } else {
+                                k.c.border_muted
+                            },
+                        )
+                        .on_press(|s: &mut AppState| {
+                            s.main_view = MainView::Phones;
+                            s.show_options = !s.show_options;
+                        })
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .child(icon(&icons::KEY, 14.0).color(k.c.icon_muted))
+                                .child(text(user_label).font(k.ty.small_medium).color(k.c.text_base)),
+                        ),
+                )
+                .child(
+                    el().key("theme-toggle")
+                        .role("button")
+                        .label(theme_label)
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(32.0, 32.0)
+                        .center()
+                        .radius(8.0)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_muted)
+                        .on_press(|s: &mut AppState| s.dark = !s.dark)
+                        .child(icon(theme_icon, 15.0).color(k.c.text_muted)),
+                ),
+        );
+
+    let progress_thread = if s.scanning && s.scan_total > 0 {
+        let pct = (s.scan_done as f32 / s.scan_total as f32).clamp(0.02, 1.0);
+        row()
+            .w_full()
+            .h(2.0)
+            .fill(k.c.border_muted)
+            .child(el().h(2.0).grow(pct).fill(accent))
+            .child(el().h(2.0).grow(1.0 - pct).fill(Color::TRANSPARENT))
+    } else {
+        hairline_h(k)
+    };
+
+    col()
+        .w_full()
         .fill(k.c.bg_deep)
         .child(
             row()
+                .w_full()
+                .h(56.0)
                 .items_center()
-                .gap(12.0)
-                .child(
-                    el().size(32.0, 32.0)
-                        .radius(8.0)
-                        .center()
-                        .fill(k.c.layer_02)
-                        .border(1.0, k.c.border_muted)
-                        .child(icon(&icons::BRAND_MARK, 18.0).color(accent)),
-                )
-                .child(
-                    row()
-                        .items_baseline()
-                        .gap(12.0)
-                        .child(text("VoIPconf").font(type_::TITLE).color(k.c.text_base))
-                        .child(
-                            text("3CX LAN phone provisioner")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                        ),
-                ),
+                .child(brand_zone)
+                .child(hairline_v(k))
+                .child(center_bar),
         )
-        .child(
-            el().key("theme-toggle")
-                .role("button")
-                .label(theme_label)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .h(32.0)
-                .px(12.0)
-                .radius(8.0)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_muted)
-                .on_press(|s: &mut AppState| s.dark = !s.dark)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(8.0)
-                        .child(icon(theme_icon, 14.0).color(k.c.text_muted))
-                        .child(text(theme_label).font(k.ty.small_medium).color(k.c.text_base)),
-                ),
-        )
+        .child(progress_thread)
 }
 
-fn sidebar(s: &AppState, k: &Kit) -> El {
-    let accent = signal_accent(s.dark);
-    let frac = if s.scan_total > 0 {
-        (s.scan_done as f32 / s.scan_total as f32).clamp(0.0, 1.0)
+fn nav_rail(s: &AppState, k: &Kit) -> El {
+    let count_of = |f: NavFilter| s.devices.iter().filter(|d| f.matches(d)).count();
+
+    let views_group = col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            el().px(10.0)
+                .pb(4.0)
+                .child(text("Workspace").font(k.ty.small_medium).color(k.c.text_faint)),
+        )
+        .child(nav_row(
+            "nav-phones",
+            Some(&icons::PHONE),
+            "Phones",
+            Some(s.devices.len()),
+            s.main_view == MainView::Phones,
+            k,
+            |s| s.main_view = MainView::Phones,
+        ))
+        .child(nav_row(
+            "nav-log",
+            Some(&icons::LIST),
+            "Activity log",
+            Some(s.logs.len()),
+            s.main_view == MainView::ActivityLog,
+            k,
+            |s| s.main_view = MainView::ActivityLog,
+        ))
+        .child(nav_row(
+            "nav-cli",
+            Some(&icons::TERMINAL),
+            "CLI / curl",
+            None,
+            s.main_view == MainView::CliPreview,
+            k,
+            |s| s.main_view = MainView::CliPreview,
+        ));
+
+    let vendors_group = col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            el().px(10.0)
+                .pb(4.0)
+                .child(text("Vendors").font(k.ty.small_medium).color(k.c.text_faint)),
+        )
+        .child(nav_row(
+            "filter-voip",
+            None,
+            "All VoIP",
+            Some(count_of(NavFilter::AllVoip)),
+            s.nav_filter == NavFilter::AllVoip,
+            k,
+            |s| {
+                s.nav_filter = NavFilter::AllVoip;
+                s.main_view = MainView::Phones;
+            },
+        ))
+        .child(nav_row(
+            "filter-fanvil",
+            None,
+            "Fanvil",
+            Some(count_of(NavFilter::Vendor(PhoneVendor::Fanvil))),
+            s.nav_filter == NavFilter::Vendor(PhoneVendor::Fanvil),
+            k,
+            |s| {
+                s.nav_filter = NavFilter::Vendor(PhoneVendor::Fanvil);
+                s.main_view = MainView::Phones;
+            },
+        ))
+        .child(nav_row(
+            "filter-grandstream",
+            None,
+            "Grandstream",
+            Some(count_of(NavFilter::Vendor(PhoneVendor::Grandstream))),
+            s.nav_filter == NavFilter::Vendor(PhoneVendor::Grandstream),
+            k,
+            |s| {
+                s.nav_filter = NavFilter::Vendor(PhoneVendor::Grandstream);
+                s.main_view = MainView::Phones;
+            },
+        ))
+        .child(nav_row(
+            "filter-snom",
+            None,
+            "Snom",
+            Some(count_of(NavFilter::Vendor(PhoneVendor::Snom))),
+            s.nav_filter == NavFilter::Vendor(PhoneVendor::Snom),
+            k,
+            |s| {
+                s.nav_filter = NavFilter::Vendor(PhoneVendor::Snom);
+                s.main_view = MainView::Phones;
+            },
+        ))
+        .child(nav_row(
+            "filter-poly",
+            None,
+            "Poly",
+            Some(count_of(NavFilter::Vendor(PhoneVendor::Poly))),
+            s.nav_filter == NavFilter::Vendor(PhoneVendor::Poly),
+            k,
+            |s| {
+                s.nav_filter = NavFilter::Vendor(PhoneVendor::Poly);
+                s.main_view = MainView::Phones;
+            },
+        ))
+        .child(nav_row(
+            "filter-yealink",
+            None,
+            "Yealink",
+            Some(count_of(NavFilter::Vendor(PhoneVendor::Yealink))),
+            s.nav_filter == NavFilter::Vendor(PhoneVendor::Yealink),
+            k,
+            |s| {
+                s.nav_filter = NavFilter::Vendor(PhoneVendor::Yealink);
+                s.main_view = MainView::Phones;
+            },
+        ))
+        .child(nav_row(
+            "filter-all",
+            None,
+            "All HTTP",
+            Some(count_of(NavFilter::AllHttp)),
+            s.nav_filter == NavFilter::AllHttp,
+            k,
+            |s| {
+                s.nav_filter = NavFilter::AllHttp;
+                s.main_view = MainView::Phones;
+            },
+        ));
+
+    col()
+        .w(208.0)
+        .h_full()
+        .padding(12.0)
+        .gap(20.0)
+        .fill(k.c.bg_deep)
+        .child(views_group)
+        .child(hairline_h(k))
+        .child(vendors_group)
+}
+
+fn phone_row(dev: &PhoneDevice, is_active: bool, dark: bool, k: &Kit) -> El {
+    let ip_sel = dev.ip.clone();
+    let ip_focus = dev.ip.clone();
+    let ip_probe = dev.ip.clone();
+    let ip_apply = dev.ip.clone();
+    let accent = signal_accent(dark);
+    let led = led_color(dev.status, dark);
+    let row_fill = if is_active {
+        k.c.layer_02
     } else {
-        0.0
+        Color::TRANSPARENT
+    };
+    let model_text = match (&dev.model, &dev.firmware) {
+        (Some(m), Some(fw)) => format!("{m}  {fw}"),
+        (Some(m), None) => m.clone(),
+        _ => "—".to_string(),
+    };
+    let apply_label = if dev.vendor_kind == PhoneVendor::Yealink {
+        "Config"
+    } else {
+        "Apply"
     };
 
-    let scan_section = col()
+    col()
+        .key(format!("phone-{}", dev.ip))
         .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(8.0)
-        .child(section_heading(&icons::RADAR, "Network discovery", k))
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(field_label("Subnet, range, or IP", k))
-                .child(
-                    TextInput::new(&s.cidr_edit)
-                        .placeholder("192.168.1.0/24")
-                        .label("Subnet CIDR or IP range")
-                        .width(None)
-                        .on_edit(|s: &mut AppState| &mut s.cidr_edit)
-                        .build(k),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(field_label("Scope", k))
-                .child(
-                    seg_track(k)
-                        .child(seg_item(
-                            "filter-voip",
-                            "All VoIP",
-                            s.vendor_filter == VendorFilter::AllVoip,
-                            k,
-                            |s| s.vendor_filter = VendorFilter::AllVoip,
-                        ))
-                        .child(seg_item(
-                            "filter-fanvil",
-                            "Fanvil",
-                            s.vendor_filter == VendorFilter::FanvilOnly,
-                            k,
-                            |s| s.vendor_filter = VendorFilter::FanvilOnly,
-                        ))
-                        .child(seg_item(
-                            "filter-all",
-                            "All HTTP",
-                            s.vendor_filter == VendorFilter::AllHttp,
-                            k,
-                            |s| s.vendor_filter = VendorFilter::AllHttp,
-                        )),
-                ),
-        )
-        .child(
-            Button::new(if s.scanning {
-                "Cancel scan"
-            } else {
-                "Scan network"
-            })
-            .variant(if s.scanning {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Contrast
-            })
-            .control_size(ControlSize::Regular)
-            .on_press(|s: &mut AppState| s.start_scan())
-            .build(k),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(Progress::new(Some(frac)).height(4.0).color(accent).build(k))
-                .child(
-                    text(if s.scan_total > 0 {
-                        format!("{} / {} hosts scanned", s.scan_done, s.scan_total)
-                    } else {
-                        "Idle".to_string()
-                    })
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-                ),
-        );
-
-    let creds_section = col()
-        .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(8.0)
-        .child(section_heading(&icons::KEY, "Credentials", k))
         .child(
             row()
                 .w_full()
-                .gap(8.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(4.0)
-                        .child(field_label("Username", k))
-                        .child(
-                            TextInput::new(&s.user_edit)
-                                .placeholder("admin")
-                                .label("Phone username")
-                                .width(None)
-                                .on_edit(|s: &mut AppState| &mut s.user_edit)
-                                .build(k),
-                        ),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(4.0)
-                        .child(field_label("Password", k))
-                        .child(
-                            TextInput::new(&s.pass_edit)
-                                .placeholder("admin")
-                                .label("Phone password")
-                                .secure()
-                                .width(None)
-                                .on_edit(|s: &mut AppState| &mut s.pass_edit)
-                                .build(k),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
+                .h(48.0)
+                .pr(20.0)
                 .items_center()
-                .gap(8.0)
-                .child(text("Presets").font(k.ty.small).color(k.c.text_faint))
-                .child(preset_chip("preset-admin", "admin/admin", k, |s| {
-                    s.set_preset_creds("admin", "admin")
+                .fill(row_fill)
+                .on_press(move |s: &mut AppState| s.active_ip = Some(ip_focus.clone()))
+                // Signature: 2pt vertical signal-teal rail on active row
+                .child(el().w(2.0).h_full().fill(if is_active {
+                    accent
+                } else {
+                    Color::TRANSPARENT
                 }))
-                .child(preset_chip("preset-poly", "Polycom/456", k, |s| {
-                    s.set_preset_creds("Polycom", "456")
-                })),
+                .child(
+                    row()
+                        .grow(1.0)
+                        .shrink()
+                        .pl(18.0)
+                        .gap(12.0)
+                        .items_center()
+                        .child(
+                            el().w(24.0).child(
+                                Checkbox::new(dev.selected)
+                                    .label(format!("Select {}", dev.ip))
+                                    .hide_label()
+                                    .on_toggle(move |s: &mut AppState| {
+                                        if let Some(d) =
+                                            s.devices.iter_mut().find(|x| x.ip == ip_sel)
+                                        {
+                                            d.selected = !d.selected;
+                                        }
+                                    })
+                                    .build(k),
+                            ),
+                        )
+                        .child(
+                            el().w(104.0).child(
+                                el().px(8.0)
+                                    .h(24.0)
+                                    .center()
+                                    .radius(6.0)
+                                    .fill(k.c.layer_01)
+                                    .border(1.0, k.c.border_muted)
+                                    .child(
+                                        text(dev.vendor_kind.short_tag())
+                                            .font(k.ty.small_medium)
+                                            .color(k.c.text_base)
+                                            .truncate(),
+                                    ),
+                            ),
+                        )
+                        .child(
+                            text(&dev.ip)
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .w(124.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(dev.mac.as_deref().unwrap_or("—"))
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted)
+                                .w(148.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(model_text)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        )
+                        .child(
+                            text(dev.auth_kind.label())
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .w(80.0)
+                                .truncate(),
+                        )
+                        .child(
+                            row()
+                                .w(112.0)
+                                .items_center()
+                                .gap(8.0)
+                                .child(dot(6.0, led))
+                                .child(
+                                    text(dev.status.label())
+                                        .font(k.ty.small)
+                                        .color(k.c.text_base)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w(116.0)
+                                .gap(8.0)
+                                .justify_end()
+                                .child(
+                                    Button::new("Probe")
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |s: &mut AppState| {
+                                            s.probe_one(ip_probe.clone())
+                                        })
+                                        .build(k),
+                                )
+                                .child(
+                                    Button::new(apply_label)
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |s: &mut AppState| {
+                                            s.apply_one(ip_apply.clone())
+                                        })
+                                        .build(k),
+                                ),
+                        ),
+                ),
         )
-        .child(
-            Checkbox::new(s.probe_during_scan)
-                .label("Probe login during scan")
-                .on_toggle(|s: &mut AppState| s.probe_during_scan = !s.probe_during_scan)
-                .build(k),
-        );
+        .child(hairline_h(k))
+}
 
-    let prov_section = col()
+fn options_tray(s: &AppState, k: &Kit) -> El {
+    let row1 = row()
         .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(8.0)
-        .child(section_heading(&icons::SERVER, "3CX provisioning", k))
+        .items_end()
+        .gap(12.0)
         .child(
             col()
-                .w_full()
+                .w(140.0)
                 .gap(4.0)
-                .child(field_label("3CX PBX IP or URL", k))
+                .child(text("Username").font(k.ty.small).color(k.c.text_muted))
                 .child(
-                    TextInput::new(&s.server_edit)
-                        .placeholder("192.168.1.50")
-                        .label("3CX PBX IP or URL")
+                    TextInput::new(&s.user_edit)
+                        .placeholder("admin")
+                        .label("Phone username")
                         .width(None)
-                        .on_edit(|s: &mut AppState| &mut s.server_edit)
+                        .on_edit(|s: &mut AppState| &mut s.user_edit)
                         .build(k),
                 ),
         )
         .child(
             col()
-                .w_full()
+                .w(140.0)
                 .gap(4.0)
-                .child(field_label("Config file (optional)", k))
+                .child(text("Password").font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    TextInput::new(&s.pass_edit)
+                        .placeholder("admin")
+                        .label("Phone password")
+                        .secure()
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.pass_edit)
+                        .build(k),
+                ),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("Presets").font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(preset_chip("preset-admin", "admin/admin", k, |s| {
+                            s.set_preset_creds("admin", "admin")
+                        }))
+                        .child(preset_chip("preset-poly", "Polycom/456", k, |s| {
+                            s.set_preset_creds("Polycom", "456")
+                        })),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(4.0)
+                .child(
+                    text("Config file (optional)")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
                 .child(
                     TextInput::new(&s.file_edit)
                         .placeholder("Blank for 3CX token URL")
@@ -981,51 +1312,21 @@ fn sidebar(s: &AppState, k: &Kit) -> El {
                         .on_edit(|s: &mut AppState| &mut s.file_edit)
                         .build(k),
                 ),
-        )
+        );
+
+    let row2 = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(16.0)
         .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(field_label("Protocol", k))
+            row()
+                .items_center()
+                .gap(12.0)
+                .child(text("Fanvil mode").font(k.ty.small).color(k.c.text_muted))
                 .child(
                     seg_track(k)
-                        .child(seg_item(
-                            "proto-http",
-                            "HTTP",
-                            s.protocol == ProvisionProtocol::Http,
-                            k,
-                            |s| s.protocol = ProvisionProtocol::Http,
-                        ))
-                        .child(seg_item(
-                            "proto-https",
-                            "HTTPS",
-                            s.protocol == ProvisionProtocol::Https,
-                            k,
-                            |s| s.protocol = ProvisionProtocol::Https,
-                        ))
-                        .child(seg_item(
-                            "proto-tftp",
-                            "TFTP",
-                            s.protocol == ProvisionProtocol::Tftp,
-                            k,
-                            |s| s.protocol = ProvisionProtocol::Tftp,
-                        ))
-                        .child(seg_item(
-                            "proto-ftp",
-                            "FTP",
-                            s.protocol == ProvisionProtocol::Ftp,
-                            k,
-                            |s| s.protocol = ProvisionProtocol::Ftp,
-                        )),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(field_label("Fanvil mode", k))
-                .child(
-                    seg_track(k)
+                        .w(248.0)
                         .child(seg_item(
                             "strat-auto",
                             "Auto",
@@ -1058,11 +1359,11 @@ fn sidebar(s: &AppState, k: &Kit) -> El {
         )
         .child(
             row()
-                .w_full()
-                .gap(12.0)
+                .items_center()
+                .gap(16.0)
                 .child(
                     Checkbox::new(s.enable_pnp)
-                        .label("SIP PnP")
+                        .label("SIP PnP (224.0.1.75)")
                         .on_toggle(|s: &mut AppState| s.enable_pnp = !s.enable_pnp)
                         .build(k),
                 )
@@ -1071,205 +1372,167 @@ fn sidebar(s: &AppState, k: &Kit) -> El {
                         .label("Reboot after apply")
                         .on_toggle(|s: &mut AppState| s.reboot_after = !s.reboot_after)
                         .build(k),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    Button::new("Apply selected")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut AppState| s.apply_selected())
-                        .build(k),
                 )
                 .child(
-                    Button::new("Apply all")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut AppState| s.apply_all_voip())
+                    Checkbox::new(s.probe_during_scan)
+                        .label("Probe login on scan")
+                        .on_toggle(|s: &mut AppState| s.probe_during_scan = !s.probe_during_scan)
                         .build(k),
                 ),
         );
 
     col()
-        .w(300.0)
-        .h_full()
+        .w_full()
         .fill(k.c.bg_deep)
+        .child(hairline_h(k))
         .child(
             col()
-                .key("sidebar-scroll")
                 .w_full()
-                .h_full()
-                .child(scan_section)
-                .child(hairline_h(k))
-                .child(creds_section)
-                .child(hairline_h(k))
-                .child(prov_section)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .scroll_bar(k),
+                .px(20.0)
+                .py(12.0)
+                .gap(12.0)
+                .child(row1)
+                .child(row2),
         )
 }
 
-fn phone_row(dev: &PhoneDevice, is_active: bool, dark: bool, k: &Kit) -> El {
-    let ip_sel = dev.ip.clone();
-    let ip_focus = dev.ip.clone();
-    let ip_probe = dev.ip.clone();
-    let ip_apply = dev.ip.clone();
-    let accent = signal_accent(dark);
-    let led = led_color(dev.status, dark);
-    let row_fill = if is_active {
-        k.c.layer_02
+fn provisioning_dock(s: &AppState, k: &Kit) -> El {
+    let selected_count = s
+        .devices
+        .iter()
+        .filter(|d| d.selected && s.nav_filter.matches(d))
+        .count();
+    let cta_label = if selected_count > 0 {
+        format!("Provision selected ({selected_count})")
     } else {
-        Color::TRANSPARENT
+        "Provision all".to_string()
     };
-    let model_text = match (&dev.model, &dev.firmware) {
-        (Some(m), Some(fw)) => format!("{m}  {fw}"),
-        (Some(m), None) => m.clone(),
-        _ => "—".to_string(),
-    };
-    let apply_label = if dev.vendor_kind == PhoneVendor::Yealink {
-        "Config"
+    let chevron = if s.show_options {
+        &icons::CHEVRON_DOWN
     } else {
-        "Apply"
+        &icons::CHEVRON_UP
     };
 
     col()
-        .key(format!("phone-{}", dev.ip))
         .w_full()
+        .fill(k.c.bg_deep)
+        .child(hairline_h(k))
         .child(
             row()
                 .w_full()
-                .h(44.0)
-                .pr(20.0)
+                .h(60.0)
+                .px(20.0)
                 .items_center()
-                .fill(row_fill)
-                .on_press(move |s: &mut AppState| s.active_ip = Some(ip_focus.clone()))
-                // Signature detail: 2pt vertical signal-teal rail on active row
-                .child(el().w(2.0).h_full().fill(if is_active {
-                    accent
-                } else {
-                    Color::TRANSPARENT
-                }))
+                .gap(12.0)
                 .child(
                     row()
+                        .items_center()
+                        .gap(8.0)
                         .grow(1.0)
                         .shrink()
-                        .pl(18.0)
-                        .gap(12.0)
-                        .items_center()
+                        .min_w(0.0)
                         .child(
-                            el().w(24.0).child(
-                                Checkbox::new(dev.selected)
-                                    .label(format!("Select {}", dev.ip))
-                                    .hide_label()
-                                    .on_toggle(move |s: &mut AppState| {
-                                        if let Some(d) =
-                                            s.devices.iter_mut().find(|x| x.ip == ip_sel)
-                                        {
-                                            d.selected = !d.selected;
-                                        }
-                                    })
+                            text("3CX server")
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            el().grow(1.0).shrink().min_w(160.0).child(
+                                TextInput::new(&s.server_edit)
+                                    .placeholder("192.168.1.50 or https://pbx/provisioning/...")
+                                    .label("3CX PBX IP or URL")
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.server_edit)
                                     .build(k),
                             ),
-                        )
-                        .child(
-                            el().w(96.0).child(
-                                el().px(8.0)
-                                    .h(20.0)
-                                    .center()
-                                    .radius(4.0)
-                                    .fill(k.c.layer_01)
-                                    .border(1.0, k.c.border_muted)
-                                    .child(
-                                        text(dev.vendor_kind.short_tag())
-                                            .font(k.ty.small_medium)
-                                            .color(k.c.text_base)
-                                            .truncate(),
-                                    ),
-                            ),
-                        )
-                        .child(
-                            text(&dev.ip)
-                                .font(k.ty.mono)
-                                .color(k.c.text_base)
-                                .w(116.0)
-                                .truncate(),
-                        )
-                        .child(
-                            text(dev.mac.as_deref().unwrap_or("—"))
-                                .font(k.ty.mono)
-                                .color(k.c.text_muted)
-                                .w(140.0)
-                                .truncate(),
-                        )
-                        .child(
-                            text(model_text)
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .grow(1.0)
-                                .shrink()
-                                .truncate(),
-                        )
-                        .child(
-                            text(dev.auth_kind.label())
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .w(76.0)
-                                .truncate(),
-                        )
-                        .child(
-                            row()
-                                .w(104.0)
-                                .items_center()
-                                .gap(8.0)
-                                .child(dot(6.0, led))
-                                .child(
-                                    text(dev.status.label())
-                                        .font(k.ty.small)
-                                        .color(k.c.text_base)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .w(112.0)
-                                .gap(8.0)
-                                .justify_end()
-                                .child(
-                                    Button::new("Probe")
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press(move |s: &mut AppState| {
-                                            s.probe_one(ip_probe.clone())
-                                        })
-                                        .build(k),
-                                )
-                                .child(
-                                    Button::new(apply_label)
-                                        .variant(ButtonVariant::Outline)
-                                        .control_size(ControlSize::Small)
-                                        .on_press(move |s: &mut AppState| {
-                                            s.apply_one(ip_apply.clone())
-                                        })
-                                        .build(k),
-                                ),
                         ),
+                )
+                .child(
+                    seg_track(k)
+                        .w(248.0)
+                        .child(seg_item(
+                            "proto-http",
+                            "HTTP",
+                            s.protocol == ProvisionProtocol::Http,
+                            k,
+                            |s| s.protocol = ProvisionProtocol::Http,
+                        ))
+                        .child(seg_item(
+                            "proto-https",
+                            "HTTPS",
+                            s.protocol == ProvisionProtocol::Https,
+                            k,
+                            |s| s.protocol = ProvisionProtocol::Https,
+                        ))
+                        .child(seg_item(
+                            "proto-tftp",
+                            "TFTP",
+                            s.protocol == ProvisionProtocol::Tftp,
+                            k,
+                            |s| s.protocol = ProvisionProtocol::Tftp,
+                        ))
+                        .child(seg_item(
+                            "proto-ftp",
+                            "FTP",
+                            s.protocol == ProvisionProtocol::Ftp,
+                            k,
+                            |s| s.protocol = ProvisionProtocol::Ftp,
+                        )),
+                )
+                .child(
+                    el().key("options-toggle")
+                        .role("button")
+                        .label("Options")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(32.0)
+                        .px(12.0)
+                        .radius(8.0)
+                        .fill(if s.show_options {
+                            k.c.layer_02
+                        } else {
+                            k.c.layer_01
+                        })
+                        .border(
+                            1.0,
+                            if s.show_options {
+                                k.c.border_base
+                            } else {
+                                k.c.border_muted
+                            },
+                        )
+                        .on_press(|s: &mut AppState| s.show_options = !s.show_options)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(icon(&icons::SLIDERS, 14.0).color(k.c.icon_muted))
+                                .child(
+                                    text("Options")
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(icon(chevron, 14.0).color(k.c.icon_muted)),
+                        ),
+                )
+                .child(
+                    Button::new(cta_label)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut AppState| s.apply_primary())
+                        .build(k),
                 ),
         )
-        .child(hairline_h(k))
 }
 
-fn phones_panel(s: &AppState, k: &Kit) -> El {
-    let total = s.devices.len();
-    let ready = s
-        .devices
+fn phones_view(s: &AppState, k: &Kit) -> El {
+    let visible = s.filtered_devices();
+    let total = visible.len();
+    let ready = visible
         .iter()
         .filter(|d| d.status == DeviceStatus::Ready)
         .count();
-    let provisioned = s
-        .devices
+    let provisioned = visible
         .iter()
         .filter(|d| d.status == DeviceStatus::Provisioned)
         .count();
@@ -1285,15 +1548,9 @@ fn phones_panel(s: &AppState, k: &Kit) -> El {
                 .items_center()
                 .gap(16.0)
                 .child(
-                    row()
-                        .items_center()
-                        .gap(8.0)
-                        .child(icon(&icons::PHONE, 14.0).color(k.c.icon_muted))
-                        .child(
-                            text("Discovered phones")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        ),
+                    text(s.nav_filter.title())
+                        .font(TextStyle::new(15.0, 500.0).lh(20.0))
+                        .color(k.c.text_base),
                 )
                 .child(
                     row()
@@ -1336,8 +1593,11 @@ fn phones_panel(s: &AppState, k: &Kit) -> El {
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut AppState| {
+                            let f = s.nav_filter;
                             for d in &mut s.devices {
-                                d.selected = true;
+                                if f.matches(d) {
+                                    d.selected = true;
+                                }
                             }
                         })
                         .build(k),
@@ -1347,8 +1607,11 @@ fn phones_panel(s: &AppState, k: &Kit) -> El {
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut AppState| {
+                            let f = s.nav_filter;
                             for d in &mut s.devices {
-                                d.selected = false;
+                                if f.matches(d) {
+                                    d.selected = false;
+                                }
                             }
                         })
                         .build(k),
@@ -1375,19 +1638,19 @@ fn phones_panel(s: &AppState, k: &Kit) -> El {
             text("Vendor")
                 .font(k.ty.small_medium)
                 .color(k.c.text_faint)
-                .w(96.0),
+                .w(104.0),
         )
         .child(
             text("IP address")
                 .font(k.ty.small_medium)
                 .color(k.c.text_faint)
-                .w(116.0),
+                .w(124.0),
         )
         .child(
             text("MAC address")
                 .font(k.ty.small_medium)
                 .color(k.c.text_faint)
-                .w(140.0),
+                .w(148.0),
         )
         .child(
             text("Model")
@@ -1400,17 +1663,17 @@ fn phones_panel(s: &AppState, k: &Kit) -> El {
             text("Auth")
                 .font(k.ty.small_medium)
                 .color(k.c.text_faint)
-                .w(76.0),
+                .w(80.0),
         )
         .child(
             text("Status")
                 .font(k.ty.small_medium)
                 .color(k.c.text_faint)
-                .w(104.0),
+                .w(112.0),
         )
         .child(
             row()
-                .w(112.0)
+                .w(116.0)
                 .justify_end()
                 .child(
                     text("Actions")
@@ -1419,34 +1682,54 @@ fn phones_panel(s: &AppState, k: &Kit) -> El {
                 ),
         );
 
-    let list_body: El = if s.devices.is_empty() {
+    let list_body: El = if visible.is_empty() {
         let hint = format!(
-            "Detected subnet: {}  —  click Scan network to find Fanvil, Grandstream, Snom, Poly, and Yealink phones",
+            "Detected subnets: {}",
             s.local_subnets.join(", ")
         );
         col()
             .w_full()
             .grow(1.0)
             .center()
-            .gap(8.0)
+            .gap(10.0)
             .padding(24.0)
-            .child(icon(&icons::RADAR, 24.0).color(k.c.text_faint))
             .child(
-                text("No phones discovered")
-                    .font(k.ty.body_medium)
-                    .color(k.c.text_muted),
+                el().size(44.0, 44.0)
+                    .radius(12.0)
+                    .center()
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_muted)
+                    .child(icon(&icons::RADAR, 20.0).color(k.c.text_muted)),
             )
-            .child(text(hint).font(k.ty.small).color(k.c.text_faint))
+            .child(
+                text(if s.devices.is_empty() {
+                    "No phones discovered yet"
+                } else {
+                    "No phones match this vendor filter"
+                })
+                .font(TextStyle::new(15.0, 500.0).lh(20.0))
+                .color(k.c.text_base),
+            )
+            .child(
+                text(if s.devices.is_empty() {
+                    "Click Scan network above to find Fanvil, Grandstream, Snom, Poly, and Yealink phones"
+                } else {
+                    "Switch to All VoIP in the sidebar to see every discovered phone"
+                })
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            )
+            .child(text(hint).font(k.ty.mono).color(k.c.text_faint))
     } else {
         let mut sc = col().key("phones-scroll").w_full().grow(1.0).min_h(0.0);
-        for dev in &s.devices {
+        for dev in visible {
             let is_active = s.active_device().is_some_and(|a| a.ip == dev.ip);
             sc = sc.child(phone_row(dev, is_active, s.dark, k));
         }
         sc.scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
     };
 
-    col()
+    let mut page = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1456,17 +1739,19 @@ fn phones_panel(s: &AppState, k: &Kit) -> El {
         .child(table_hdr)
         .child(hairline_h(k))
         .child(list_body)
+        .child(if s.show_options {
+            options_tray(s, k).key("options-tray")
+        } else {
+            el().key("options-tray-empty")
+        });
+    page = page.child(provisioning_dock(s, k).key("prov-dock"));
+    page
 }
 
-fn bottom_drawer(s: &AppState, k: &Kit) -> El {
-    let active_desc = s
-        .active_device()
-        .map(|d| format!("{} · {}", d.ip, d.vendor_kind.short_tag()))
-        .unwrap_or_else(|| "No device selected".to_string());
-
-    let tabs = row()
+fn activity_log_view(s: &AppState, k: &Kit) -> El {
+    let header = row()
         .w_full()
-        .h(40.0)
+        .h(48.0)
         .px(20.0)
         .items_center()
         .justify_between()
@@ -1475,108 +1760,169 @@ fn bottom_drawer(s: &AppState, k: &Kit) -> El {
                 .items_center()
                 .gap(12.0)
                 .child(
-                    row()
-                        .padding(4.0)
-                        .gap(4.0)
-                        .radius(8.0)
-                        .fill(k.c.bg_deep)
-                        .border(1.0, k.c.border_muted)
-                        .child(tab_item(
-                            "tab-log",
-                            &icons::LIST,
-                            "Activity log",
-                            s.bottom_tab == BottomTab::Log,
-                            k,
-                            |s| s.bottom_tab = BottomTab::Log,
-                        ))
-                        .child(tab_item(
-                            "tab-cli",
-                            &icons::TERMINAL,
-                            "CLI / curl",
-                            s.bottom_tab == BottomTab::Cli,
-                            k,
-                            |s| s.bottom_tab = BottomTab::Cli,
-                        )),
+                    text("Activity log")
+                        .font(TextStyle::new(15.0, 500.0).lh(20.0))
+                        .color(k.c.text_base),
                 )
-                .child(text(active_desc).font(k.ty.mono).color(k.c.text_faint)),
+                .child(
+                    text(format!("{} entries", s.logs.len()))
+                        .font(k.ty.mono)
+                        .color(k.c.text_faint),
+                ),
         )
-        .child(if s.bottom_tab == BottomTab::Log {
-            Button::new("Clear")
-                .variant(ButtonVariant::GhostMuted)
+        .child(
+            Button::new("Clear log")
+                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| s.logs.clear())
-                .build(k)
-        } else {
-            el()
-        });
+                .build(k),
+        );
 
-    let body = match s.bottom_tab {
-        BottomTab::Log => {
-            let mut log_col = col()
-                .key("log-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(4.0);
-            for line in &s.logs {
-                log_col = log_col.child(
-                    text(line)
-                        .font(k.ty.mono)
-                        .color(k.c.text_muted)
-                        .selectable(true),
-                );
-            }
-            el().w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .padding(12.0)
-                .radius(8.0)
-                .fill(k.c.bg_deep)
-                .border(1.0, k.c.border_muted)
-                .child(log_col.scroll(ScrollSpec { stick_bottom: true }).scroll_bar(k))
-        }
-        BottomTab::Cli => {
-            let (sample_ip, vendor) = s
-                .active_device()
-                .map(|d| (d.ip.as_str(), d.vendor_kind))
-                .unwrap_or(("<PHONE_IP>", PhoneVendor::Fanvil));
-            let cmds = generate_vendor_cli_commands(vendor, sample_ip, &s.creds(), &s.prov_cfg());
-            let cli_col = col()
-                .key("cli-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(
-                    text(cmds)
-                        .font(k.ty.mono)
-                        .color(k.c.text_base)
-                        .selectable(true),
-                );
-            el().w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .padding(12.0)
-                .radius(8.0)
-                .fill(k.c.bg_deep)
-                .border(1.0, k.c.border_muted)
-                .child(cli_col.scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
-        }
-    };
+    let mut log_col = col()
+        .key("full-log-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0);
+    for line in &s.logs {
+        log_col = log_col.child(
+            text(line)
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .selectable(true),
+        );
+    }
 
     col()
         .w_full()
-        .h(224.0)
+        .grow(1.0)
+        .min_h(0.0)
         .fill(k.c.bg_base)
-        .child(tabs)
+        .child(header)
+        .child(hairline_h(k))
         .child(
             col()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .px(20.0)
-                .pb(12.0)
-                .child(body),
+                .py(16.0)
+                .child(
+                    el().w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .padding(16.0)
+                        .radius(8.0)
+                        .fill(k.c.bg_deep)
+                        .border(1.0, k.c.border_muted)
+                        .child(log_col.scroll(ScrollSpec { stick_bottom: true }).scroll_bar(k)),
+                ),
         )
+}
+
+fn cli_preview_view(s: &AppState, k: &Kit) -> El {
+    let active_ip = s.active_device().map(|d| d.ip.as_str()).unwrap_or("");
+    let header = row()
+        .w_full()
+        .h(48.0)
+        .px(20.0)
+        .items_center()
+        .justify_between()
+        .child(
+            text("CLI / curl")
+                .font(TextStyle::new(15.0, 500.0).lh(20.0))
+                .color(k.c.text_base),
+        )
+        .child(
+            text(
+                s.active_device()
+                    .map(|d| format!("Target: {} ({})", d.ip, d.vendor_kind.short_tag()))
+                    .unwrap_or_else(|| "Target: <PHONE_IP>".to_string()),
+            )
+            .font(k.ty.mono)
+            .color(k.c.text_faint),
+        );
+
+    let mut device_chips = row().w_full().gap(8.0);
+    for d in &s.devices {
+        let is_active = d.ip == active_ip;
+        let ip_click = d.ip.clone();
+        let chip_label = format!("{} · {}", d.vendor_kind.short_tag(), d.ip);
+        device_chips = device_chips.child(
+            el().key(format!("cli-chip-{}", d.ip))
+                .role("button")
+                .label(chip_label.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(28.0)
+                .px(12.0)
+                .center()
+                .radius(6.0)
+                .fill(if is_active { k.c.layer_03 } else { k.c.layer_01 })
+                .border(
+                    1.0,
+                    if is_active {
+                        k.c.border_base
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .on_press(move |s: &mut AppState| s.active_ip = Some(ip_click.clone()))
+                .child(
+                    text(chip_label)
+                        .font(k.ty.small_medium)
+                        .color(if is_active { k.c.text_base } else { k.c.text_muted }),
+                ),
+        );
+    }
+
+    let (sample_ip, vendor) = s
+        .active_device()
+        .map(|d| (d.ip.as_str(), d.vendor_kind))
+        .unwrap_or(("<PHONE_IP>", PhoneVendor::Fanvil));
+    let cmds = generate_vendor_cli_commands(vendor, sample_ip, &s.creds(), &s.prov_cfg());
+
+    let cli_col = col()
+        .key("full-cli-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            text(cmds)
+                .font(TextStyle::new(13.0, 400.0).mono().lh(20.0))
+                .color(k.c.text_base)
+                .selectable(true),
+        );
+
+    let mut content = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(20.0)
+        .py(16.0)
+        .gap(12.0);
+    if !s.devices.is_empty() {
+        content = content.child(device_chips);
+    }
+    content = content.child(
+        el().w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(16.0)
+            .radius(8.0)
+            .fill(k.c.bg_deep)
+            .border(1.0, k.c.border_muted)
+            .child(cli_col.scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)),
+    );
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(k.c.bg_base)
+        .child(header)
+        .child(hairline_h(k))
+        .child(content)
 }
 
 fn footer_bar(s: &AppState, k: &Kit) -> El {
@@ -1586,10 +1932,14 @@ fn footer_bar(s: &AppState, k: &Kit) -> El {
     } else {
         led_color(DeviceStatus::Provisioned, s.dark)
     };
+    let selected_n = s.devices.iter().filter(|d| d.selected).count();
     let status_text = if s.scanning {
         format!("Scanning {} / {} hosts", s.scan_done, s.scan_total)
     } else {
-        format!("Idle — {}", s.cidr_edit.text.trim())
+        format!(
+            "Idle — {}  ·  {selected_n} selected",
+            s.cidr_edit.text.trim()
+        )
     };
 
     row()
@@ -1647,29 +1997,41 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         oklch(0.16, 0.008, 255.0)
     };
     let accent = signal_accent(s.dark);
-    let k = Kit::from_palette(rune_kit::PaletteSeed { bg, fg, accent });
+    let mut k = Kit::from_palette(rune_kit::PaletteSeed { bg, fg, accent });
+
+    // Upgrade typography scale for IBM Plex Sans + JetBrains Mono (no cramped 11pt labels)
+    k.ty.small = TextStyle::new(12.0, 400.0).lh(16.0);
+    k.ty.small_medium = TextStyle::new(12.0, 500.0).lh(16.0);
+    k.ty.ui = TextStyle::new(13.5, 400.0).lh(20.0);
+    k.ty.ui_medium = TextStyle::new(13.5, 500.0).lh(20.0);
+    k.ty.body = TextStyle::new(14.0, 400.0).lh(21.0);
+    k.ty.body_medium = TextStyle::new(14.0, 500.0).lh(21.0);
+    k.ty.mono = TextStyle::new(12.5, 400.0).mono().lh(18.0);
+
+    let main_pane = match s.main_view {
+        MainView::Phones => phones_view(s, &k).key("main-phones"),
+        MainView::ActivityLog => activity_log_view(s, &k).key("main-log"),
+        MainView::CliPreview => cli_preview_view(s, &k).key("main-cli"),
+    };
 
     let workspace = col()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h_full()
-        .child(phones_panel(s, &k))
-        .child(hairline_h(&k))
-        .child(bottom_drawer(s, &k));
+        .child(main_pane);
 
     col()
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
-        .child(header_bar(s, &k))
-        .child(hairline_h(&k))
+        .child(top_command_bar(s, &k))
         .child(
             row()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(sidebar(s, &k))
+                .child(nav_rail(s, &k))
                 .child(hairline_v(&k))
                 .child(workspace),
         )
@@ -1681,22 +2043,28 @@ pub fn run() {
     let _ = rune::set_app_icon(include_bytes!("../assets/icon.png"));
     let mut spec = AppSpec::new(
         "VoIPconf — Multi-Vendor 3CX Auto-Provisioner",
-        (1200.0, 800.0),
+        (1200.0, 760.0),
         AppState::new,
         view,
     );
-    spec.min_size = Some((940.0, 620.0));
+    spec.min_size = Some((920.0, 600.0));
+    spec.fonts = APP_FONTS;
+    spec.families = ("IBM Plex Sans", "JetBrains Mono");
     spec.setup = Some(setup);
     spec.poll = Some(poll);
     spec.scenes = &[
         ("demo", |s| s.seed_demo()),
+        ("demo_options", |s| {
+            s.seed_demo();
+            s.show_options = true;
+        }),
         ("demo_light", |s| {
             s.seed_demo();
             s.dark = false;
         }),
         ("demo_cli", |s| {
             s.seed_demo();
-            s.bottom_tab = BottomTab::Cli;
+            s.main_view = MainView::CliPreview;
         }),
     ];
     rune::run(spec);
@@ -1717,7 +2085,7 @@ mod tests {
         rt.state.seed_demo();
         rt.frame(0.0);
 
-        // Footer link exists and exposes link role + ahmedfayaz.com href
+        // Footer link exists and exposes ahmedfayaz.com
         assert!(rt.find("footer-link").is_some(), "footer-link must exist");
         let a11y = rt.accessibility_json().to_string();
         assert!(
@@ -1732,14 +2100,13 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.protocol, ProvisionProtocol::Https);
 
-        // Vendor filter toggle
-        let (fx, fy) = rt.find("filter-fanvil").expect("filter-fanvil exists");
-        rt.pointer_down(fx, fy);
-        rt.pointer_up(fx, fy);
+        // Options tray toggle + Polycom/456 preset
+        let (ox, oy) = rt.find("options-toggle").expect("options-toggle exists");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.vendor_filter, VendorFilter::FanvilOnly);
+        assert!(rt.state.show_options);
 
-        // Credential preset
         let (cx, cy) = rt.find("preset-poly").expect("preset-poly exists");
         rt.pointer_down(cx, cy);
         rt.pointer_up(cx, cy);
@@ -1747,17 +2114,36 @@ mod tests {
         assert_eq!(rt.state.user_edit.text, "Polycom");
         assert_eq!(rt.state.pass_edit.text, "456");
 
-        // CLI tab toggle
-        let (tx, ty) = rt.find("tab-cli").expect("tab-cli exists");
+        // Vendor filter row
+        let (fx, fy) = rt.find("filter-fanvil").expect("filter-fanvil exists");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.nav_filter, NavFilter::Vendor(PhoneVendor::Fanvil));
+
+        // Main view navigation: CLI -> Log -> Phones
+        let (tx, ty) = rt.find("nav-cli").expect("nav-cli exists");
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.bottom_tab, BottomTab::Cli);
+        assert_eq!(rt.state.main_view, MainView::CliPreview);
 
-        // Theme toggle
-        let (lx, ly) = rt.find("theme-toggle").expect("theme-toggle exists");
+        let (lx, ly) = rt.find("nav-log").expect("nav-log exists");
         rt.pointer_down(lx, ly);
         rt.pointer_up(lx, ly);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.main_view, MainView::ActivityLog);
+
+        let (nx, ny) = rt.find("nav-phones").expect("nav-phones exists");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.main_view, MainView::Phones);
+
+        // Theme toggle
+        let (thx, thy) = rt.find("theme-toggle").expect("theme-toggle exists");
+        rt.pointer_down(thx, thy);
+        rt.pointer_up(thx, thy);
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.dark);
     }
